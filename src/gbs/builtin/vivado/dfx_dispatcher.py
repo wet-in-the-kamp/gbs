@@ -14,7 +14,8 @@ from ..dfx_sources import reference_sources
 from ..output_copy.task import CopyTask
 from .base import VivadoDispatcherBase
 from .dfx_task import (
-    INSTANCE_FILE, INTERFACE_FILES, INTERFACE_INSTANCE, MANIFEST, MODULE_SYNTH, REFERENCE, STATIC_ROUTED, STATIC_SYNTH,
+    INSTANCE_FILE, INTERFACE_FILES, INTERFACE_INSTANCE, MANIFEST, MODULE_SYNTH, REFERENCE, REGIONS,
+    STATIC_ROUTED, STATIC_SYNTH,
     VERIFY_REPORT, VIVADO_VERSION, BitstreamWrite, ConfigurationVerify, Implementation,
     ModuleSynthesis, PlatformPackage, PlatformUnpack, ReconfigurableCell, StaticSynthesis,
 )
@@ -162,7 +163,8 @@ class VivadoDfxPlatformDispatcher(_DfxDispatcher):
                  target: dict[str, str] | None = None):
         super().__init__(context, "vivado-dfx-platform", vhdl_std, vivado_tool, target)
         self.partitions = platform["partitions"]
-        self.cells = [ReconfigurableCell(name, p["instance"], tuple(p["region"]))
+        self.cells = [ReconfigurableCell(name, p["instance"], tuple(p["region"]),
+                                         size=p.get("size", {}), near=p.get("near", ""))
                       for name, p in self.partitions.items()]
         self.static: StaticSynthesis | None = None
         self.implementation: Implementation | None = None
@@ -225,10 +227,11 @@ class VivadoDfxPlatformDispatcher(_DfxDispatcher):
         outputs = self._implementation_outputs("implementation")
         static_routed = self._resource("implementation", "static_routed.dcp", STATIC_ROUTED)
         version = self._resource("implementation", "vivado_version.txt", VIVADO_VERSION)
+        regions = self._resource("implementation", "regions.json", REGIONS)
         self.implementation = Implementation(
             self, self._session("implementation"), "platform", self.cells,
             inputs=[static_synth, *module_synths, *instances],
-            outputs=[*outputs.values(), static_routed, version])
+            outputs=[*outputs.values(), static_routed, version, regions])
 
         full = self._resource("bitstream", "full.bit", "bitstream")
         partials = {cell.name: self._resource("bitstream", f"{cell.name}_partial.bit",
@@ -247,7 +250,7 @@ class VivadoDfxPlatformDispatcher(_DfxDispatcher):
             for cell in self.cells if self.partitions[cell.name].get("file")}
         PlatformPackage(
             self, part, self.context.get_topcell(), self.cells, descriptions,
-            inputs=[static_routed, version, reference, *instances,
+            inputs=[static_routed, version, regions, reference, *instances,
                     *(r for i in interfaces.values() for r in i.values())],
             outputs=[package])
 

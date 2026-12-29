@@ -26,12 +26,16 @@ from __future__ import annotations
 import hashlib
 import json
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ...build import tcl
 from ...build.task import BuildError, Task
 from ...project.dfx import PACKAGE_MANIFEST
+from .dfx_region import (
+    COLUMNS_TCL, Device, RegionError, Request, amounts, regions_find, shortages,
+    utilization_parse,
+)
 from .project import ProjectCommand
 from .task import ReportingCommand
 
@@ -53,6 +57,8 @@ INTERFACE_INSTANCE = "vivado-dfx-instance"
 INSTANCE_FILE = "instance.txt"
 VIVADO_VERSION = "vivado-dfx-version"
 MANIFEST = "vivado-dfx-manifest"
+# Regions of the partitions: those of the project, or those found for a size
+REGIONS = "vivado-dfx-regions"
 VERIFY_REPORT = "vivado-dfx-verify-report"
 
 # Version of the platform package layout
@@ -169,6 +175,10 @@ class ReconfigurableCell:
     # Entity of the black box, when a plugin generating it said so: finds
     # the cell without instance, checks it with one
     entity: str = ""
+    # What the largest module uses, and the clock region to be close to,
+    # to find the region
+    size: dict[str, int] = field(default_factory=dict)
+    near: str = ""
 
     @property
     def pblock(self) -> str:
@@ -181,8 +191,7 @@ class ReconfigurableCell:
     def resolved(self, path: Path) -> "ReconfigurableCell":
         """The cell with the instance static synthesis found, from its
         instance file"""
-        return ReconfigurableCell(self.name, path.read_text().strip(), self.region,
-                                  self.entity)
+        return replace(self, instance=path.read_text().strip())
 
 
 class Platform:
@@ -212,7 +221,8 @@ class Platform:
         return self.data["partitions"]
 
     def cell(self, name: str) -> ReconfigurableCell:
-        return ReconfigurableCell(name, self.partitions[name]["instance"])
+        data = self.partitions[name]
+        return ReconfigurableCell(name, data["instance"], size=data.get("size", {}))
 
 
 def userid_of(static: Path) -> str:
@@ -435,6 +445,9 @@ class Implementation(_SessionOwner, ReportingCommand):
 
     With the synthesized static design as input, implements it along with
     a module in each cell, then strips the modules and locks the result.
+    Partitions with a size get their region there, once it is known what
+    the static design uses.
+
     With a locked static design, implements one module in its cell, the
     other cells holding no logic.
     """
@@ -445,6 +458,10 @@ class Implementation(_SessionOwner, ReportingCommand):
                          inputs=inputs, outputs=outputs,
                          description=f"Vivado DFX implementation of {name}")
         self.cells = cells
+        # Partition to what its region has, for regions found
+        self.capacities: dict[str, dict[str, float]] = {}
+        # Partition to what its module uses, for those with a size
+        self.used: dict[str, dict[str, float]] = {}
 
     @property
     def implements_static(self) -> bool:
@@ -467,6 +484,10 @@ class Implementation(_SessionOwner, ReportingCommand):
         static = STATIC_SYNTH if self.implements_static else STATIC_ROUTED
         await self.step_run("open the static design", "open_checkpoint",
                             str(self.input_path(static)))
+        to_place = [c for c in self.cells if c.size and not c.region]
+        if self.implements_static and to_place:
+            # The modules are not in yet
+            static_use, part = await self._utilization(work_dir / "static_usage.txt")
 
         for cell in self.cells:
             if self.implements_static:
@@ -480,8 +501,13 @@ class Implementation(_SessionOwner, ReportingCommand):
             for resource in self.inputs_of_type("xilinx-constraints-tcl"):
                 await self.step_run("constrain the module", "read_xdc", "-unmanaged",
                                     "-cells", cell.instance, str(resource.path))
-            if self.implements_static:
+            await self._size_check(cell, work_dir)
+            if self.implements_static and cell.region:
                 await self._floorplan(cell)
+        if self.implements_static:
+            if to_place:
+                await self._regions_find(to_place, static_use, part, work_dir)
+            self._regions_write()
         for cell in self._empty_cells():
             await self.step_run(f"leave partition {cell.name} empty", "update_design",
                                 "-cell", cell.instance, "-buffer_ports")
@@ -513,6 +539,88 @@ class Implementation(_SessionOwner, ReportingCommand):
             await self.step_run("lock the static design", "lock_design",
                                 "-level", "routing")
             await self.checkpoint_write(self.output_path(STATIC_ROUTED))
+
+    async def _utilization(self, report: Path, *argv) -> tuple[dict, dict]:
+        """Resources something uses, and those it may use"""
+        await self.step_run("count resources", "report_utilization", "-file",
+                            str(report), *argv)
+        return utilization_parse(report.read_text())
+
+    def _capacity(self, cell: ReconfigurableCell) -> dict[str, float]:
+        """What the region of a partition of a platform package has, if known"""
+        manifests = self.inputs_of_type(MANIFEST)
+        if not manifests:
+            return {}
+        return Platform.load(manifests[0].path).partitions[cell.name].get("capacity", {})
+
+    async def _size_check(self, cell: ReconfigurableCell, work_dir: Path) -> None:
+        """Compare a module with the size its partition was made for"""
+        if not cell.size:
+            return
+        used, _ = await self._utilization(work_dir / f"{cell.name}_usage.txt",
+                                          "-cells", cell.cell)
+        self.used[cell.name] = used
+        self._fit_check(cell, self._capacity(cell))
+        over = [f"{used[name]:g} {name} instead of {count}"
+                for name, count in cell.size.items() if used.get(name, 0) > count]
+        if over:
+            self.warning(f"The module is larger than the size of partition '{cell.name}', "
+                         f"and may not place or route: it uses {', '.join(over)}")
+
+    def _fit_check(self, cell: ReconfigurableCell, capacity: dict[str, float]) -> None:
+        """Stop before placement if a module needs more than its region has"""
+        lacking = shortages(self.used[cell.name], capacity) if capacity else []
+        if lacking:
+            raise BuildError(f"The module does not fit in partition '{cell.name}'. It uses "
+                             + "; ".join(lacking) + " in the region")
+
+    async def _regions_find(self, cells: list[ReconfigurableCell], static_use: dict,
+                            part: dict, work_dir: Path) -> None:
+        """Find and reserve a region for the partitions which have a size
+
+        Partitions with a region have it by now: the map tells what is
+        left.
+        """
+        script = work_dir / "gbs_dfx_columns.tcl"
+        script.write_text(COLUMNS_TCL)
+        await self.step_run("load the region search", "source", str(script))
+        columns = work_dir / "columns.txt"
+        await self.step_run("read the columns of the device", "gbs_dfx_columns", str(columns))
+        try:
+            regions = regions_find(
+                Device.parse(columns.read_text()),
+                [Request(c.name, c.size, c.near) for c in cells], static_use, part)
+        except RegionError as e:
+            raise BuildError(f"DFX regions: {e}")
+        for name, region in regions.items():
+            cell, = [c for c in cells if c.name == name]
+            placed = replace(cell, region=tuple(region.ranges))
+            self.cells[self.cells.index(cell)] = placed
+            await self._floorplan(placed)
+            # Vivado may take sites away from a region to make it legal
+            _, capacity = await self._utilization(
+                work_dir / f"{name}_region.txt", "-pblocks",
+                tcl.Expansion(["get_pblocks", placed.pblock]))
+            lacking = shortages(cell.size, capacity)
+            if lacking:
+                raise BuildError(f"DFX partition '{name}': region {' '.join(region.ranges)} "
+                                 f"is too small once adjusted by Vivado: it takes "
+                                 + "; ".join(lacking))
+            self._fit_check(cell, capacity)
+            self.capacities[name] = capacity
+            self.info(
+                f"DFX partition {name}: region in clock region "
+                f"{', '.join(region.clock_regions)}, with {amounts(capacity)}. To keep it "
+                f"there, replace its size with:\n  region:\n"
+                + "\n".join(f"    - {r}" for r in region.ranges))
+
+    def _regions_write(self) -> None:
+        """Tell the regions to the platform package"""
+        data = {c.name: {"region": list(c.region),
+                         **({"size": c.size, "capacity": self.capacities.get(c.name, {})}
+                            if c.size else {})}
+                for c in self.cells}
+        self.output_path(REGIONS).write_text(json.dumps(data, indent=2) + "\n")
 
     async def _floorplan(self, cell: ReconfigurableCell) -> None:
         """Reserve the region of a reconfigurable cell"""
@@ -612,6 +720,7 @@ class PlatformPackage(Task):
             self.cells = [c.resolved(self._input(INTERFACE_INSTANCE, c.name))
                           for c in self.cells]
         static = self._input(STATIC_ROUTED)
+        regions = json.loads(self._input(REGIONS).read_text())
         manifest = {
             "format": PLATFORM_FORMAT,
             "part": self.part,
@@ -621,7 +730,7 @@ class PlatformPackage(Task):
             "partitions": {
                 cell.name: {
                     "instance": cell.instance,
-                    "region": list(cell.region),
+                    **regions[cell.name],
                     "entity": self._input(INTERFACE_ENTITY, cell.name).read_text().strip(),
                 } for cell in self.cells},
         }

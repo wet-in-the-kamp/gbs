@@ -23,6 +23,8 @@ from gbs.repository.loader import LoadError, load_project
 from gbs.ui.messages import MessageSeverity, ToolMessage
 from gbs.builtin.vivado.vivado_tcl import Session
 
+from .test_vivado_dfx_region import device_text
+
 PART = "xczu2eg-sfvc784-1-i"
 
 PROJECT = """
@@ -167,6 +169,28 @@ def partition(**changes):
     return {"partitions": {"slot": {k: v for k, v in data.items() if v is not None}}}
 
 
+def sized(size, **changes):
+    """Partition with a size rather than a region"""
+    data = partition(size=size, **changes)
+    del data["partitions"]["slot"]["region"]
+    return data
+
+
+def test_parse_size():
+    slot, = DfxConfig.parse(sized({"luts": 3000, "dsps": 20}, near="X1Y1"), Path("/p")).partitions
+
+    assert slot.region == [] and slot.near == "X1Y1"
+    assert slot.to_dict()["size"] == {"luts": 3000, "dsps": 20}
+
+
+def test_parse_size_in_the_description_file(tmp_path):
+    (tmp_path / "slot.yaml").write_text("size: {luts: 3000}\nnear: X0Y1\n")
+
+    slot, = DfxConfig.parse(partition(region=None, file="slot.yaml"), tmp_path).partitions
+
+    assert slot.size == {"luts": 3000} and slot.near == "X0Y1"
+
+
 def test_parse_platform():
     dfx = DfxConfig.parse(partition(region="CLOCKREGION_X1Y1", constraints="c.xdc"),
                           Path("/base"))
@@ -216,7 +240,16 @@ def test_parse_instances_left_out():
     ({"partition": "a", "x": 1}, "unknown keys: x"),
     ({"partition": "a b"}, "letters"),
     ({"partitions": {"a b": {}}}, "letters"),
-    (partition(region=None), "missing 'region'"),
+    (partition(region=None), "missing 'region' or 'size'"),
+    (partition(size={"luts": 1}), "'region' tells where .* 'size' lets gbs find it"),
+    (partition(near="X0Y0"), "'near' goes with 'size'"),
+    (sized({}), "'size' must tell what the largest module uses"),
+    (sized(3000), "'size' must tell what the largest module uses"),
+    (sized({"alms": 3}), "unknown resources: alms, expected luts"),
+    (sized({"luts": "many"}), "luts must be a number, not 'many'"),
+    (sized({"luts": -1}), "luts must be a number"),
+    (sized({"luts": 0}), "asks for nothing"),
+    (sized({"luts": 1}, near="SLICE_X0Y0"), "'near' must be a clock region such as X1Y1"),
     (partition(reference=None), "missing 'reference'"),
     (partition(modules={"m": "lib.m"}), "'modules' is gone"),
     (partition(instance="a b"), "cell path"),
@@ -244,6 +277,7 @@ def test_parse_description_file(tmp_path):
 
 
 @pytest.mark.parametrize("content, data, message", [
+    ("size: {luts: 1}", {}, "'region' tells where"),
     (None, dict(region=None), "cannot read .*slot.yaml"),
     ("region: [a", dict(region=None), "not valid YAML"),
     ("- SLICE_X0Y0", dict(region=None), "must be a mapping"),
@@ -779,6 +813,101 @@ async def test_platform_implementation(tmp_path):
     assert steps == sorted(steps)
 
 
+def usage(luts, available=47232):
+    return (f"| CLB LUTs* | {luts} | 0 | 0 | {available} | 1.00 |\n"
+            f"| LUT as Memory | 0 | 0 | 0 | {available // 2} | 0.00 |\n")
+
+
+def usage_writer(module=200, capacity=920):
+    """Effect writing what report_utilization would for the whole design,
+    a module, or a region"""
+    def effect(text):
+        path = Path(text.split("{-file} {")[1].split("}")[0])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(usage(module) if "-cells" in text else
+                        usage(module, capacity) if "-pblocks" in text else usage(5000))
+    return effect
+
+
+def slot_size(s):
+    return s.replace('region: ["SLICE_X0Y0:SLICE_X9Y59", "RAMB36_X0Y0:RAMB36_X0Y11"]',
+                     "size: {luts: 700}\n          near: X0Y1")
+
+
+def size_effects(**kwargs):
+    return {"gbs_dfx_version": writer("2025.1.1\n"),
+            "gbs_dfx_columns": writer(device_text(rows=20)),
+            "report_utilization": usage_writer(**kwargs)}
+
+
+@pytest.mark.asyncio
+async def test_platform_finds_the_region_of_a_size(tmp_path):
+    tasks = []
+    commands = await run(tmp_path, "dfx_platform_impl", edit=slot_size, prepare=tasks.append,
+                         effects=size_effects())
+
+    # Two CLBs without what is left to the next clock regions are not enough
+    found = ["SLICE_X1Y65:SLICE_X3Y114", "RAMB36_X0Y13:RAMB36_X0Y22",
+             "RAMB18_X0Y26:RAMB18_X0Y45"]
+    # Once the regions given are taken, before placement
+    steps = [position(commands, text) for text in (
+        "static_usage.txt", "read_checkpoint {-cell} {shell/slot}",
+        "create_pblock {pblock_other}", "gbs_dfx_columns {", "create_pblock {pblock_slot}",
+        "{-add} {SLICE_X1Y65:SLICE_X3Y114}", "slot_region.txt", "place_design")]
+    assert steps == sorted(steps)
+    regions = json.loads(tasks[0].output_path(dfx_task.REGIONS).read_text())
+    assert regions == {
+        "slot": {"region": found, "size": {"luts": 700},
+                 "capacity": {"luts": 920, "lutrams": 460}},
+        "other": {"region": ["SLICE_X20Y0:SLICE_X29Y59"]}}
+
+
+@pytest.mark.asyncio
+async def test_platform_without_room(tmp_path):
+    with pytest.raises(BuildError, match="part is too small for partitions slot .700 luts"):
+        effects = size_effects()
+        effects["report_utilization"] = lambda text: writer(usage(47000))(
+            "x {" + text.split("{-file} {")[1].split("}")[0] + "}")
+        await run(tmp_path, "dfx_platform_impl", edit=slot_size, effects=effects)
+
+
+@pytest.mark.asyncio
+async def test_region_too_small_once_adjusted(tmp_path):
+    with pytest.raises(BuildError, match="too small once adjusted by Vivado.* 700 luts, there are 600"):
+        await run(tmp_path, "dfx_platform_impl", edit=slot_size,
+                  effects=size_effects(capacity=600))
+
+
+@pytest.mark.asyncio
+async def test_reference_larger_than_its_size(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(dfx_task.Implementation, "warning",
+                        lambda self, message, **kwargs: warnings.append(message))
+    await run(tmp_path, "dfx_platform_impl", edit=slot_size, effects=size_effects(module=800))
+    assert ["800 luts instead of 700" in w for w in warnings] == [True]
+
+
+@pytest.mark.asyncio
+async def test_reference_too_large_for_the_region(tmp_path):
+    with pytest.raises(BuildError, match="does not fit in partition 'slot'.* 1000 luts, there are 920"):
+        await run(tmp_path, "dfx_platform_impl", edit=slot_size, effects=size_effects(module=1000))
+
+
+@pytest.mark.asyncio
+async def test_module_too_large_for_the_region(tmp_path):
+    def prepare(task):
+        data = manifest()
+        data["partitions"]["slot"].update(size={"luts": 700}, capacity={"luts": 920})
+        file_put(task.input_path(dfx_task.MANIFEST), json.dumps(data))
+
+    with pytest.raises(BuildError, match="does not fit in partition 'slot'.* 1000 luts, there are 920"):
+        await run(tmp_path, "dfx_module_impl", group="alpha", prepare=prepare,
+                  effects=size_effects(module=1000))
+    commands = await run(tmp_path, "dfx_module_impl", group="alpha", prepare=prepare,
+                         effects=size_effects(module=900))
+    assert any(c.startswith("place_design") for c in commands)
+
+
 @pytest.mark.asyncio
 async def test_module_implementation(tmp_path):
     def prepare(task):
@@ -860,10 +989,15 @@ def test_userid_tells_static_designs_apart(tmp_path):
 
 # --- Platform package -----------------------------------------------------------
 
-async def package_build(tmp_path, **kwargs):
+async def package_build(tmp_path, regions=None, **kwargs):
     task = tasks_of(await dispatch(tmp_path, **kwargs))["dfx_platform_package"]
     for resource in task.inputs:
         if resource.file_type == "build-definition":
+            continue
+        if resource.file_type == dfx_task.REGIONS:
+            file_put(resource.path, json.dumps(regions or {
+                "slot": {"region": ["SLICE_X0Y0:SLICE_X9Y59", "RAMB36_X0Y0:RAMB36_X0Y11"]},
+                "other": {"region": ["SLICE_X20Y0:SLICE_X29Y59"]}}))
             continue
         file_put(resource.path, b"version 2025.1.1\n" if resource.file_type
                  == dfx_task.VIVADO_VERSION else f"<{resource.path.name}>")
@@ -891,6 +1025,19 @@ async def test_package_has_the_description_files(tmp_path):
     with zipfile.ZipFile(path) as zf:
         assert zf.read("slot/description.yaml").decode() == description
         assert "other/description.yaml" not in zf.namelist()
+
+
+@pytest.mark.asyncio
+async def test_package_has_the_regions_found(tmp_path):
+    slot = {"region": ["SLICE_X1Y60:SLICE_X2Y119"], "size": {"luts": 700},
+            "capacity": {"luts": 920}}
+    path = await package_build(tmp_path, regions={"slot": slot, "other": {"region": []}},
+                               edit=slot_size)
+
+    with zipfile.ZipFile(path) as zf:
+        data = json.loads(zf.read("manifest.json"))
+    assert data["partitions"]["slot"] == {
+        "instance": "shell/slot", "entity": "slot_entity", **slot}
 
 
 @pytest.mark.asyncio

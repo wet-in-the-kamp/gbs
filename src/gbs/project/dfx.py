@@ -25,8 +25,17 @@ among the black boxes no other partition names, by the entity a plugin
 generating it registered (BuildContext.dfx_cell_register()), or as the
 only one.
 
+Instead of a region, a partition may have a size, what its largest
+module uses. The backend then finds a region holding it, close to the
+clock region given as `near`, if any:
+
+    accelerator:
+      size: {luts: 3000, dsps: 20, brams: 8}
+      near: X1Y1
+      reference: mylib.rm_adder
+
 What describes the partition itself rather than its use in a design,
-the region for now, may be in a YAML file of its own, given as `file`,
+its region or size, may be in a YAML file of its own, given as `file`,
 so that it is tracked and shared as a source:
 
     dfx:
@@ -72,13 +81,16 @@ from pathlib import Path
 from typing import Any, Optional
 
 __all__ = ["DfxConfig", "DfxError", "DfxModule", "DfxPartition", "DfxPlatform",
-           "PACKAGE_MANIFEST", "PLATFORM_TYPE", "module_platform_resolve"]
+           "PACKAGE_MANIFEST", "PLATFORM_TYPE", "SIZE_RESOURCES", "module_platform_resolve"]
 
 # File type of a platform package
 PLATFORM_TYPE = "dfx-platform"
 
 # Member of a platform package describing it: part, partitions
 PACKAGE_MANIFEST = "manifest.json"
+
+# What the size of a partition may count
+SIZE_RESOURCES = ("luts", "registers", "lutrams", "dsps", "brams", "urams")
 
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
@@ -103,12 +115,16 @@ class DfxPartition:
         instance: Cell path below the topcell, as Vivado spells it, or
             empty to find it in the static design
         region: Ranges of the device reserved for it: sites or clock
-            regions for Vivado, coordinates for Quartus
+            regions for Vivado, coordinates for Quartus. Empty when the
+            partition has a size.
         reference: gbs partition (library.partition) of the module the
             static design is implemented with, or the name of a root
             partition of the project
         constraints: Extra XDC files for the synthesis of the reference
         file: Partition description file the region was read from
+        size: What the largest module uses, by resource, for the backend
+            to find a region
+        near: Clock region to look for a region around, empty for anywhere
     """
     name: str
     instance: str
@@ -116,6 +132,8 @@ class DfxPartition:
     reference: str
     constraints: list[Path] = field(default_factory=list)
     file: Optional[Path] = None
+    size: dict[str, int] = field(default_factory=dict)
+    near: str = ""
 
     _INSTANCE = re.compile(r"[^\s{}\\\"$;]+")
     _SITE = r"[A-Z][A-Z0-9_]*_X\d+Y\d+"
@@ -123,11 +141,12 @@ class DfxPartition:
     _RANGE = re.compile(rf"{_SITE}(:{_SITE})?|X\d+_Y\d+:X\d+_Y\d+")
     # library.partition, or the name of a root partition of the project
     _SOURCE = re.compile(r"[^\s.]+(\.[^\s.]+)?")
-    _KEYS = {"instance", "region", "reference", "constraints", "file"}
-    # Keys a partition description file may have. gbs reads the region;
-    # the interface is left to plugins, which may generate the units
-    # around the partition from it.
-    _FILE_KEYS = {"region", "interface"}
+    _NEAR = re.compile(r"X\d+Y\d+")
+    _KEYS = {"instance", "region", "size", "near", "reference", "constraints", "file"}
+    # Keys a partition description file may have. gbs reads the region or
+    # the size; the interface is left to plugins, which may generate the
+    # units around the partition from it.
+    _FILE_KEYS = {"region", "size", "near", "interface"}
 
     @classmethod
     def _file_read(cls, where: str, data: dict, base_path: Path) -> tuple[dict, Optional[Path]]:
@@ -160,6 +179,36 @@ class DfxPartition:
         return merged, path
 
     @classmethod
+    def _size_parse(cls, where: str, data: dict) -> tuple[dict[str, int], str]:
+        """The `size` and `near` of a partition, empty if it has none"""
+        if "size" not in data:
+            if "near" in data:
+                raise DfxError(f"{where}: 'near' goes with 'size'")
+            return {}, ""
+        if "region" in data:
+            raise DfxError(f"{where}: 'region' tells where the partition is, 'size' lets gbs "
+                           f"find it: not both")
+        size = data["size"]
+        known = ", ".join(SIZE_RESOURCES)
+        if not isinstance(size, dict) or not size:
+            raise DfxError(f"{where}: 'size' must tell what the largest module uses, "
+                           f"among {known}")
+        unknown = [str(k) for k in size if k not in SIZE_RESOURCES]
+        if unknown:
+            raise DfxError(f"{where}: 'size': unknown resources: {', '.join(unknown)}, "
+                           f"expected {known}")
+        for resource, count in size.items():
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise DfxError(f"{where}: 'size': {resource} must be a number, not {count!r}")
+        if not any(size.values()):
+            raise DfxError(f"{where}: 'size' asks for nothing")
+        near = data.get("near", "")
+        if near != "" and (not isinstance(near, str) or not cls._NEAR.fullmatch(near)):
+            raise DfxError(f"{where}: 'near' must be a clock region such as X1Y1, "
+                           f"not {near!r}")
+        return dict(size), near
+
+    @classmethod
     def parse(cls, name: Any, data: Any, base_path: Path) -> "DfxPartition":
         """Parse and validate one entry of `partitions:`
 
@@ -182,9 +231,11 @@ class DfxPartition:
         if unknown:
             raise DfxError(f"{where}: unknown keys: {', '.join(sorted(map(str, unknown)))}")
         data, file = cls._file_read(where, data, base_path)
-        for key in ("region", "reference"):
-            if not data.get(key):
-                raise DfxError(f"{where}: missing '{key}'")
+        size, near = cls._size_parse(where, data)
+        if not size and not data.get("region"):
+            raise DfxError(f"{where}: missing 'region' or 'size'")
+        if not data.get("reference"):
+            raise DfxError(f"{where}: missing 'reference'")
 
         instance = data.get("instance", "")
         if instance != "" and (not isinstance(instance, str)
@@ -192,7 +243,7 @@ class DfxPartition:
             raise DfxError(f"{where}: 'instance' must be a cell path below the topcell, "
                            f"such as shell/accel")
 
-        region = data["region"]
+        region = data.get("region", [])
         if isinstance(region, str):
             region = [region]
         if not isinstance(region, list):
@@ -221,6 +272,8 @@ class DfxPartition:
             reference=reference,
             constraints=[(base_path / c).resolve() for c in constraints],
             file=file,
+            size=size,
+            near=near,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -230,6 +283,7 @@ class DfxPartition:
             "reference": self.reference,
             "constraints": [str(c) for c in self.constraints],
             **({"file": str(self.file)} if self.file is not None else {}),
+            **({"size": dict(self.size), "near": self.near} if self.size else {}),
         }
 
 
