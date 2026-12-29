@@ -206,10 +206,10 @@ accelerator}``, when the platform has several. Output groups building a module
 need no ``topcell`` and no ``target``: they come from the platform.
 
 ``size`` is what the largest module uses: gbs finds a region of the device for
-it. A ``region`` may be given instead, and must be with Quartus. Either may be
-in a YAML file of its own, given as ``file``. In a platform with several partitions, ``dfx_partition`` tells which
-one a ``partial-bitstream`` output is for. The Vivado and Quartus Prime Pro
-backends support this section, see :doc:`backends/vivado_dfx` and
+it. A ``region`` may be given instead. Either may be in a YAML file of its own,
+given as ``file``. In a platform with several partitions, ``dfx_partition``
+tells which one a ``partial-bitstream`` output is for. The Vivado and Quartus
+Prime Pro backends support this section, see :doc:`backends/vivado_dfx` and
 :doc:`backends/quartus_dfx`.
 
 Output Groups

@@ -17,15 +17,17 @@ import hashlib
 import json
 import re
 import zipfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ...build.task import BuildError, Resource, Task
 from ...project.dfx import PACKAGE_MANIFEST, PLATFORM_TYPE
+from ..vivado.dfx_region import RegionError, Request, amounts
+from .dfx_region import PROBE, ChipMap, bounds_parse, probe_files, regions_find
 from .task import ProjectSetup, QuartusSubprocess
 
-__all__ = ["ReconfigurableCell", "Platform", "PlatformProjectSetup", "StaticExport", "PlatformPackage",
-           "PlatformUnpack", "ModuleProjectSetup", "PartialCheck", "base_assignments",
+__all__ = ["ReconfigurableCell", "Platform", "DeviceMap", "PlatformProjectSetup", "StaticExport",
+           "PlatformPackage", "PlatformUnpack", "ModuleProjectSetup", "PartialCheck", "base_assignments",
            "module_assignments", "hierarchy_path", "regions_parse"]
 
 STATIC_QDB = "quartus-dfx-static-qdb"
@@ -34,6 +36,8 @@ MANIFEST = "quartus-dfx-manifest"
 VERSION = "quartus-dfx-version"
 RAW_PARTIAL = "quartus-dfx-partial-rbf"
 INSTANCES = "quartus-dfx-instances"
+REGIONS = "quartus-dfx-regions"
+DEVICE_MAP = "quartus-dfx-device-map"
 
 PLATFORM_FORMAT = 1
 PLATFORM_TOOL = "quartus"
@@ -87,6 +91,9 @@ class ReconfigurableCell:
     region: tuple[str, ...] = ()
     # Entity of the instance, when a plugin generating it said so
     entity: str = ""
+    # What its modules need, for gbs to find the region, and the sector to be close to
+    size: dict[str, int] = field(default_factory=dict)
+    near: str = ""
 
 
 class Platform:
@@ -213,22 +220,74 @@ project_close
 class _QuartusCommand(Task):
     """Task running Quartus executables of its choice"""
 
-    async def command_run(self, executable: str, *args: str) -> list[str]:
+    async def command_run(self, executable: str, *args: str, cwd: Path | None = None,
+                          may_fail: bool = False) -> list[str]:
+        """Run an executable, and return its messages
+
+        With `may_fail`, a failure is not reported: the messages tell.
+        """
         from ...utils import resolve_tool_exe
         process = QuartusSubprocess(
             argv=[str(resolve_tool_exe(self.dispatcher._get_quartus_bin() / executable)), *args],
-            cwd=self.dispatcher.context.output_path,
+            cwd=cwd or self.dispatcher.context.output_path,
             env=self.dispatcher.tool_env or None,
         )
         lines = []
         async for message in process:
             lines.append(message.message)
-            await self.add_message_obj(message)
-        if process.returncode != 0:
+            if not may_fail:
+                await self.add_message_obj(message)
+        if process.returncode != 0 and not may_fail:
             raise process.failure(
                 tool=executable,
                 message=f"{executable} failed with return code {process.returncode}")
         return lines
+
+
+class DeviceMap(_QuartusCommand):
+    """Tell what is where in the device, to find regions
+
+    It takes the Fitter a few minutes, and only depends on the device and
+    on the version of Quartus: a map made for the same is kept.
+    """
+
+    def __init__(self, dispatcher, device: str, outputs: list):
+        super().__init__(dispatcher, "dfx_device_map", inputs=[], outputs=outputs,
+                         description="Map the resources of the device")
+        self.device = device
+
+    async def _probe(self, directory: Path, size: tuple[int, int] | None) -> list[str]:
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, content in probe_files(self.device, size).items():
+            (directory / name).write_text(content)
+        await self.command_run("quartus_syn", PROBE, cwd=directory)
+        return await self.command_run("quartus_fit", "--plan", "--place", PROBE,
+                                      cwd=directory, may_fail=size is None)
+
+    async def work(self) -> None:
+        output, = self.outputs
+        made_for = {"part": self.device,
+                    "quartus": version_of("\n".join(await self.command_run(
+                        "quartus_sh", "--version")))}
+        try:
+            data = json.loads(output.path.read_text())
+        except (OSError, ValueError):
+            data = {}
+        if data.get("made_for") == made_for:
+            output.path.touch()
+            return
+        directory = output.path.parent.absolute() / PROBE
+        try:
+            size = bounds_parse("\n".join(await self._probe(directory / "bounds", None)))
+            await self._probe(directory / "cells", size)
+            report = directory / "cells" / f"{PROBE}.fit.place.rpt"
+            if not report.exists():
+                raise RegionError(f"Quartus did not write {report}")
+            chip = ChipMap.parse(report.read_text(errors="replace"), size)
+        except RegionError as e:
+            raise BuildError(f"DFX regions: {e}")
+        self.info(f"The device has {amounts(chip.total)}")
+        output.path.write_text(json.dumps({"made_for": made_for, **chip.to_json()}) + "\n")
 
 
 class PlatformProjectSetup(ProjectSetup, _QuartusCommand):
@@ -236,7 +295,8 @@ class PlatformProjectSetup(ProjectSetup, _QuartusCommand):
 
     Partitions are assigned to instances. For those the project does not
     tell the instance of, the design is synthesized a first time, in a
-    revision of its own, to find that of the entity.
+    revision of its own, to find that of the entity. For those which have
+    a size, the region is found on the map of the device.
     """
 
     REVISION = "locate"
@@ -244,6 +304,8 @@ class PlatformProjectSetup(ProjectSetup, _QuartusCommand):
     def __init__(self, *args, cells: list[ReconfigurableCell], **kwargs):
         super().__init__(*args, **kwargs)
         self.cells = cells
+        # What the regions found have
+        self.capacities: dict[str, dict] = {}
 
     async def _locate(self, entities: list[str]) -> list[str]:
         directory = self.dispatcher.context.output_path.absolute()
@@ -270,7 +332,36 @@ class PlatformProjectSetup(ProjectSetup, _QuartusCommand):
             instances.append(candidates[0].replace("|", "/"))
         return instances
 
+    def _regions_find(self) -> None:
+        sized = [c for c in self.cells if c.size]
+        if not sized:
+            return
+        chip = ChipMap.from_json(json.loads(_tagged(self.inputs, DEVICE_MAP).read_text()))
+        taken = [chip.region(corners) for c in self.cells if not c.size
+                 for corners in regions_parse(c.name, c.region)]
+        try:
+            regions = regions_find(chip, [Request(c.name, c.size, c.near) for c in sized], taken)
+        except RegionError as e:
+            raise BuildError(f"DFX regions: {e}")
+        for name, region in regions.items():
+            self.info(f"DFX partition {name}: region with {amounts(region.capacity)}. To keep "
+                      f"it there, replace its size with:\n  region: {region.coordinates}")
+        self.cells = [replace(c, region=(regions[c.name].coordinates,)) if c.size else c
+                      for c in self.cells]
+        self.capacities = {name: dict(region.capacity) for name, region in regions.items()}
+
+    def _regions_write(self) -> None:
+        """Tell the regions to the platform package"""
+        path = _tagged(self.outputs, REGIONS)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            c.name: {"region": list(c.region),
+                     **({"size": c.size, "capacity": self.capacities[c.name]} if c.size else {})}
+            for c in self.cells}, indent=2) + "\n")
+
     async def work(self) -> None:
+        self._regions_find()
+        self._regions_write()
         missing = [c for c in self.cells if not c.instance]
         if missing:
             instances = dict(zip((c.name for c in missing),
@@ -351,6 +442,7 @@ class PlatformPackage(Task):
     async def work(self) -> None:
         static = _tagged(self.inputs, STATIC_QDB)
         instances = json.loads(_tagged(self.inputs, INSTANCES).read_text())
+        regions = json.loads(_tagged(self.inputs, REGIONS).read_text())
         with open(static, "rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         # A module build reads them again: a database only holds the
@@ -369,7 +461,7 @@ class PlatformPackage(Task):
             "static": digest,
             "constraints": of(None),
             "partitions": {
-                c.name: {"instance": instances[c.name], "region": list(c.region),
+                c.name: {"instance": instances[c.name], **regions[c.name],
                          "entity": c.entity, "constraints": of(c.name)}
                 for c in self.cells},
         }

@@ -14,7 +14,8 @@ from ...project.dfx import PLATFORM_TYPE
 from ..dfx_sources import reference_sources
 from . import dfx_task
 from .dfx_task import (
-    INSTANCES, MANIFEST, RAW_PARTIAL, REFERENCE_QDB, STATIC_QDB, VERSION, ReconfigurableCell,
+    DEVICE_MAP, INSTANCES, MANIFEST, RAW_PARTIAL, REFERENCE_QDB, REGIONS, STATIC_QDB, VERSION,
+    ReconfigurableCell,
 )
 from .dispatcher import QuartusDispatcher
 
@@ -82,17 +83,14 @@ class QuartusDfxPlatformDispatcher(_DfxDispatcher):
     def _cells_create(self) -> None:
         entities = self.context.dfx_cells
         for name, p in self.partitions.items():
-            if p.get("size"):
-                raise ConfigurationError(
-                    f"DFX partition '{name}': gbs only finds a region from a size for Vivado, "
-                    f"give a 'region'")
             entity = (entities.get(Path(p["file"]).resolve(), "") if p.get("file") else "")
             if not p["instance"] and not entity:
                 raise ConfigurationError(
                     f"DFX partition '{name}' needs its 'instance', the path of the "
                     f"reconfigurable cell below the topcell: no plugin told its entity")
             self.cells.append(
-                ReconfigurableCell(name, p["instance"], tuple(p["region"]), entity))
+                ReconfigurableCell(name, p["instance"], tuple(p["region"]), entity,
+                                   p.get("size") or {}, p.get("near") or ""))
 
     def _setup_create(self, **kwargs):
         return dfx_task.PlatformProjectSetup(cells=self.cells, **kwargs)
@@ -102,7 +100,14 @@ class QuartusDfxPlatformDispatcher(_DfxDispatcher):
         await super()._task_graph_create()
         directory = self.context.output_path / "dfx"
         instances = self._resource(directory / "instances.json", INSTANCES)
+        regions = self._resource(directory / "regions.json", REGIONS)
         self._setup_task.add_output(instances)
+        self._setup_task.add_output(regions)
+        if any(c.size for c in self.cells):
+            device_map = self._resource(directory / "device_map.json", DEVICE_MAP)
+            self.attach_definition_dependencies(
+                dfx_task.DeviceMap(self, self.device, outputs=[device_map]))
+            self._setup_task.add_input(device_map, consume=False)
         if self._asm_task is None:
             return
 
@@ -122,7 +127,7 @@ class QuartusDfxPlatformDispatcher(_DfxDispatcher):
                 for name, p in self.partitions.items() if p.get("file")}
             self._packages.append(dfx_task.PlatformPackage(
                 self, self.device, self.context.get_topcell(), self.cells, descriptions,
-                inputs=[static, version, instances, *references],
+                inputs=[static, version, instances, regions, *references],
                 outputs=packages))
         self._partials_create([c.name for c in self.cells])
 
