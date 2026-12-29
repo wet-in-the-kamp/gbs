@@ -48,6 +48,9 @@ What differs from Vivado
   only. The routing region is one unit larger on each side: those of two
   partitions must not overlap, so leave room between them.
 
+``size`` and ``near``
+  Not supported yet: give a ``region``.
+
 ``instance``
   Below the topcell, with slashes. It may be left out when a plugin
   generating the partition told its entity: gbs then synthesizes the
