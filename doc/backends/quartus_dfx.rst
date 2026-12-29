@@ -18,7 +18,7 @@ Quartus Prime Pro Edition.
          partitions:
            slot:
              instance: shell/slot
-             region: X10_Y20:X59_Y79
+             size: {luts: 3000, dsps: 20}
              reference: demo.rm_passthrough
      - name: subtractor
        deps: [demo.rm_subtractor]
@@ -49,7 +49,9 @@ What differs from Vivado
   partitions must not overlap, so leave room between them.
 
 ``size`` and ``near``
-  Not supported yet: give a ``region``.
+  Resources are ``luts``, ``registers``, ``brams`` (M20K blocks) and
+  ``dsps``. ``near`` is a sector of the device, such as ``X1Y0``. See
+  `Regions from a size`_.
 
 ``instance``
   Below the topcell, with slashes. It may be left out when a plugin
@@ -73,6 +75,52 @@ Quartus version
   A module build needs the version the platform was built with, and stops
   otherwise: the package holds databases of that version only. (Quartus
   can export version-compatible ones, gbs does not.)
+
+Regions from a size
+-------------------
+
+With a ``size``, the largest module's use of each resource, gbs finds the
+region:
+
+.. code-block:: yaml
+
+   accelerator:
+     size: {luts: 3000, dsps: 20, brams: 8}
+     near: X1Y0                      # optional
+     reference: demo.rm_adder
+
+As for Vivado, it leaves some room above the size for the module to be
+placed and routed. An ALM counts as 2 LUTs and 4 registers.
+
+The region is a rectangle, which follows the partial reconfiguration user
+guide of Altera (683834):
+
+- It is in one sector if it fits, and otherwise in as few as possible: a
+  sector is configured as a whole.
+- Its routing region, one unit larger on each side, is one unit inside the
+  edges of the sectors.
+- Partitions in the same half of a sector are on different rows, since
+  they can't share a row clock region, with room for their routing regions
+  in between. Those with a ``region`` are avoided too.
+- Neither region splits a DSP block, which is two columns wide: the Fitter
+  refuses it.
+
+Among these, gbs takes the one with the smallest width plus height.
+
+The build log and the ``manifest.json`` of the package tell the region
+and what it has. Any change of the sizes may move it. To keep it, replace
+the ``size`` with the ``region`` line of the log.
+
+gbs does not check that the static design fits in the rest of the device:
+the Fitter does.
+
+Quartus has no command telling what is where in a device. gbs asks the
+Fitter, with a small design that has a region per column and
+4 rows, and reads what each has in its placement report. This takes about
+2 minutes, once for a build folder: the map is kept in
+``dfx/device_map.json`` until the device or the version of Quartus
+changes, or ``gbs project clean``. It was tried on Agilex 5 only: when
+the report of another device can't be read, gbs asks for a ``region``.
 
 How it works
 ------------

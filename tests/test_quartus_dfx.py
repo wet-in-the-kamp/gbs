@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from .quartus_chip import SIZE, fitter_report
 
 from gbs.build.context import BuildContext
 from gbs.build.task import BuildError
@@ -94,6 +95,14 @@ if tool == "quartus_sh":
     print("Quartus Prime Shell")
     print("Version 25.3.1 Build 100 @EDITION@")
     sys.exit()
+if args[-1] == "device_map":
+    if tool == "quartus_fit" and pathlib.Path.cwd().name == "bounds":
+        print('Error (18588): "cell_0_0" is constrained to the placement region (99999, 99999) '
+              'to (99999, 99999) that is outside the chip bounds of (0, 0) to (@LAST@)')
+        sys.exit(3)
+    if tool == "quartus_fit":
+        pathlib.Path("device_map.fit.place.rpt").write_text((root / "device_map.rpt").read_text())
+    sys.exit()
 out = pathlib.Path("output_files")
 out.mkdir(exist_ok=True)
 def put(*names):
@@ -131,8 +140,10 @@ def project_make(tmp_path, edit=lambda s: s, magic="0x97566593", edition="Pro Ed
     for tool in ("sh", "syn", "map", "fit", "sta", "asm", "cdb"):
         path = bin_dir / f"quartus_{tool}"
         path.write_text(FAKE.replace("@MAGIC@", magic).replace("@EDITION@", edition)
+                        .replace("@LAST@", f"{SIZE[0] - 1}, {SIZE[1] - 1}")
                         .replace("@INSTANCES@", repr(dict(instances))))
         path.chmod(0o755)
+    (tmp_path / "quartus_install/device_map.rpt").write_text(fitter_report())
     (tmp_path / "project.gbs.yaml").write_text(edit(PROJECT))
     config = GBSConfig(tools=[
         ToolConfig("quartus", config={"path": str(tmp_path / "quartus_install")})])
@@ -252,11 +263,55 @@ async def test_needs_instance_or_entity(tmp_path):
                     edit=lambda s: s.replace("          instance: shell/slot\n", ""))
 
 
+def slot_sized(size, region="X2_Y2:X9_Y5"):
+    """The slot partition with a size, the other one in a region of the small chip"""
+    return lambda s: s.replace("region: X10_Y20:X59_Y79", size).replace(
+        'region: ["X70_Y20:X89_Y39", "X70_Y40:X79_Y49"]', f"region: {region}")
+
+
+def calls(tmp_path, text):
+    return (tmp_path / "quartus_install/calls.log").read_text().count(text)
+
+
 @pytest.mark.asyncio
-async def test_size_is_for_vivado(tmp_path):
-    with pytest.raises(Exception, match="'slot': gbs only finds a region from a size for Vivado"):
-        await build(tmp_path, "platform", edit=lambda s: s.replace(
-            "region: X10_Y20:X59_Y79", "size: {luts: 700}"))
+async def test_region_found_from_size(tmp_path):
+    await build(tmp_path, "platform",
+                edit=slot_sized("size: {luts: 700, brams: 2}\n          near: X0Y0"))
+
+    with zipfile.ZipFile(tmp_path / "build/platform.zip") as zf:
+        slot = json.loads(zf.read("manifest.json"))["partitions"]["slot"]
+        other = json.loads(zf.read("manifest.json"))["partitions"]["other"]
+    (left, bottom, right, top), = regions_parse("slot", slot["region"])
+    assert right < 24 and bottom > 7
+    assert slot["size"] == {"luts": 700, "brams": 2} and slot["capacity"]["luts"] >= 700
+    assert other["region"] == ["X2_Y2:X9_Y5"] and "size" not in other
+    assert (f'PLACE_REGION "X{left} Y{bottom} X{right} Y{top}" -to "shell|slot"'
+            in qsf(tmp_path, "platform"))
+    # Once for the bounds of the chip, once for what it has
+    assert calls(tmp_path, "quartus_fit --plan --place device_map") == 2
+
+
+@pytest.mark.asyncio
+async def test_device_map_is_kept(tmp_path):
+    await build(tmp_path, "platform", edit=slot_sized("size: {luts: 700}"))
+    await build(tmp_path, "platform", edit=slot_sized("size: {luts: 1500}"))
+
+    assert calls(tmp_path, "quartus_fit --plan --place device_map") == 2
+    manifest = json.loads(zipfile.ZipFile(tmp_path / "build/platform.zip").read("manifest.json"))
+    assert manifest["partitions"]["slot"]["size"] == {"luts": 1500}
+
+
+@pytest.mark.asyncio
+async def test_no_device_map_without_size(tmp_path):
+    await build(tmp_path, "platform")
+    assert calls(tmp_path, "quartus_fit --plan") == 0
+
+
+@pytest.mark.asyncio
+async def test_no_region_for_size(tmp_path):
+    with pytest.raises(BuildError) as error:
+        await build(tmp_path, "platform", edit=slot_sized("size: {luts: 90000}"))
+    assert "no region for 90000 luts" in f"{error.value} {error.value.report}"
 
 
 def slot_file(monkeypatch, tmp_path):
