@@ -23,8 +23,8 @@ root:
       partitions:
         blinker:
           instance: slot
-          region:
-            - SLICE_X38Y60:SLICE_X47Y119
+          # What the largest module uses: gbs finds a place for it
+          size: {luts: 100, registers: 100}
           reference: dfx_blink.slow
 
   # Fast blinker, built on the platform package: a module
