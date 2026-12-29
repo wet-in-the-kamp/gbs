@@ -47,9 +47,7 @@ root partition with the platform package among its sources:
          partitions:
            accelerator:
              instance: shell/accel
-             region:
-               - SLICE_X38Y60:SLICE_X47Y119
-               - DSP48E2_X3Y24:DSP48E2_X4Y47
+             size: {luts: 3000, dsps: 20}
              reference: mylib.rm_adder
 
      - name: subtractor
@@ -94,9 +92,11 @@ which maps a name to each reconfigurable partition:
   when a plugin generated it (see below), or else as the only one. It fails,
   listing the black boxes, if none or several match. With an instance and a
   generated cell, gbs checks that the instance is a black box of that entity.
-- ``region``: site or clock region ranges reserved for the modules. They must
-  hold the largest module, with every type of site it uses. Full clock region
-  height is recommended.
+- ``size``: what the largest module uses. gbs finds a region of the device for
+  it, see `Size of a Partition`_.
+- ``near`` (optional, with ``size``): the clock region to be close to.
+- ``region``, instead of ``size``: the region, for those who want to choose it.
+  See `Choosing the Region`_.
 - ``reference``: the gbs partition (``library.partition``) of the module the
   static design is implemented with, or the name of a root partition of the
   project, whose sources are those of the module. It is the module of the full
@@ -107,15 +107,13 @@ which maps a name to each reconfigurable partition:
 - ``file`` (optional): a YAML file describing the partition, see below.
 
 What describes the partition rather than its use in the design may be kept in
-a file of its own, to track it in git and share it as a source. For now this
-is the ``region``:
+a file of its own, to track it in git and share it as a source. This is the
+``size`` and ``near``, or the ``region``:
 
 .. code-block:: yaml
 
    # accelerator.dfx.yaml
-   region:
-     - SLICE_X38Y60:SLICE_X47Y119
-     - DSP48E2_X3Y24:DSP48E2_X4Y47
+   size: {luts: 3000, dsps: 20}
 
 .. code-block:: yaml
 
@@ -136,7 +134,110 @@ registers, conversion to the flat ports of the black box), see `Generated
 Boundary`_. The file is in the platform package, so that module builds have it
 too.
 
-Outputs:
+Size of a Partition
+~~~~~~~~~~~~~~~~~~~
+
+Modules are placed in a region of the device, set aside for them when the
+platform is built. The designer only has to tell how large the largest module
+will be, in the numbers utilization reports give:
+
+.. code-block:: yaml
+
+   size:
+     luts: 3000        # "CLB LUTs" or "Slice LUTs"
+     registers: 4000   # "CLB Registers" or "Slice Registers"
+     lutrams: 200      # "LUT as Memory": small memories, shift registers
+     dsps: 20          # "DSPs"
+     brams: 8          # "Block RAM Tile": blocks of 36 kbit, 18 kbit ones are half
+     urams: 0          # "URAM"
+
+Only what matters needs to be there. Count what modules use, not what the
+region should have: gbs adds the room Vivado needs to place and route them, so
+that the LUTs and registers asked for fill at most three quarters of the
+region. The region may have more than asked for, DSPs for instance: the build
+tells what it has. When ``lutrams`` is left out, the region can hold some, but
+not a given number.
+
+This is the size of every module to come, not that of the reference module.
+Changing it later means building the platform again, and all its modules. In
+doubt, ask for more, as long as the static design has room: the price is a
+larger partial bitstream, longer to load.
+
+gbs looks for the region once the static design is synthesized, on the device
+as Vivado describes it. The region:
+
+- has whole columns, with every type of site there
+- leaves alone the columns shared with I/O banks or the processor, and those
+  where the static design has cells at fixed places, or pblocks
+- leaves the static design what it uses, with the same margin
+- is apart from the other partitions, whether they have a ``size`` or a
+  ``region``
+- is a rectangle, unless it has to go around columns of something else
+  (configuration, I/O...)
+- is the smallest one, on as few clock regions as possible
+
+As AMD recommends (UG909), it stops 5 CLBs before the next clock region (15
+with URAMs), where Vivado routes the modules. The partial bitstream is not
+smaller for it: whole columns of a clock region are always loaded.
+
+gbs goes no further: it knows neither the timing of the design nor what the
+partition is connected to. If timing is not met, try another ``near``, or choose
+the region.
+
+``near`` asks for a place, for instance next to the I/O or the processor ports
+the partition works with:
+
+.. code-block:: yaml
+
+   size: {luts: 3000, dsps: 20}
+   near: X1Y1
+
+This is a clock region, as the Vivado device view and its clock utilization
+report name them: X0Y0 is at the bottom left. The region is there if there is
+room, otherwise as close as possible.
+
+The build tells the region it found, and the package has it too, in its
+manifest. The same design gives the same region, but changing the static
+design may move it. To keep it, replace the size with the region the build
+tells:
+
+.. code-block:: text
+
+   DFX partition accelerator: region in clock region X1Y1, with 4000 luts,
+   2000 lutrams, 8000 registers, 10 brams, 40 dsps. To keep it there, replace
+   its size with:
+     region:
+       - SLICE_X38Y65:SLICE_X47Y114
+       - DSP48E2_X3Y26:DSP48E2_X4Y45
+       - RAMB36_X5Y13:RAMB36_X5Y22
+       - RAMB18_X5Y26:RAMB18_X5Y45
+
+This is for UltraScale and UltraScale+, and was tested on Zynq UltraScale+.
+Partitions of 7 series devices need a ``region``.
+
+The build stops when there is no room, telling what lacks. A module using more
+than the size gives a warning; one using more than the region has stops the
+build before placement.
+
+Choosing the Region
+~~~~~~~~~~~~~~~~~~~
+
+``region`` gives the ranges of sites of the region instead:
+
+.. code-block:: yaml
+
+   region:
+     - SLICE_X38Y60:SLICE_X47Y119
+     - DSP48E2_X3Y24:DSP48E2_X4Y47
+
+They must hold the largest module, with every type of site it uses: a DSP which
+is inside the rectangle, but not listed, is not for modules. On UltraScale and
+UltraScale+, stop a few CLBs before the next clock region, as above. On 7
+series, full clock region height is recommended. The build does not check the
+size of modules then: placement fails if one does not fit.
+
+Outputs
+~~~~~~~
 
 - ``dfx-platform``: the platform package, a zip file
 - ``bitstream``: the full bitstream, with the reference modules
@@ -210,8 +311,7 @@ What the designer writes:
    .. code-block:: yaml
 
       # accelerator.dfx.yaml
-      region:
-        - SLICE_X38Y60:SLICE_X47Y119
+      size: {luts: 3000, dsps: 20}
       interface:
         library: mylib           # library of the generated units and of the RMs
         entity: accel_rp         # the RP, what the static design instantiates
@@ -347,8 +447,8 @@ Platform:
    ports and clocks of each cell are read from the result.
 2. Each reference module is synthesized out of context, with its own sources
    only.
-3. The static design is placed and routed with the reference modules, then
-   stripped of them and locked.
+3. Partitions with a ``size`` get their region. The static design is placed and
+   routed with the reference modules, then stripped of them and locked.
 4. Bitstreams are written, and the locked static design, the implementation
    with the reference modules and the interface of each partition are
    packaged.
