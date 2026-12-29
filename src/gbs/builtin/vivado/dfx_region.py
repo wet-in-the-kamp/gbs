@@ -10,19 +10,23 @@ interconnect, a CLB and the block RAM next to it...): a region has whole
 units, or Vivado takes sites away from it. Units shared with something
 else than logic, such as an I/O bank or the processor, are left out.
 
-The shape follows the floorplanning rules of UG909 for UltraScale and
-UltraScale+: rectangles, going around as few other columns
-(configuration, I/O...) as possible, and short of the clock regions above
-and below, for the routing of modules to expand there. Configuration
-frames are a clock region high whatever the height of the region: less
-would not make the partial bitstream smaller.
+The shape follows the floorplanning rules of UG909, which depend on the
+family:
 
-7 series follow other rules, and are not supported.
+- 7 series: whole clock regions, which resetting a module once loaded
+  needs, and away from the partitions above and below
+- UltraScale and later: short of the clock regions above and below, for
+  the routing of modules to expand there. Configuration frames are a
+  clock region high whatever the height of the region: less would not
+  make the partial bitstream smaller.
+- all: rectangles, going around as few other columns (clocks,
+  configuration, I/O...) as possible
 """
 
 from __future__ import annotations
 import re
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Iterator, Mapping
 
 __all__ = ["COLUMNS_TCL", "FILL", "Device", "Region", "RegionError", "Request",
@@ -33,9 +37,9 @@ __all__ = ["COLUMNS_TCL", "FILL", "Device", "Region", "RegionError", "Request",
 # be used.
 FILL = {"luts": 0.75, "registers": 0.75, "lutrams": 0.75}
 
-# CLBs in the height of a clock region, and those left out next to another
-# one. Units are 5 CLBs high with a DSP or a block RAM, 15 with an URAM,
-# and must not be cut.
+# UltraScale: CLBs in the height of a clock region, and those left out next
+# to another one. Units are 5 CLBs high with a DSP or a block RAM, 15 with
+# an URAM, and must not be cut.
 CLOCK_REGION_CLBS = 60
 MARGIN = 5
 MARGIN_URAM = 15
@@ -44,11 +48,14 @@ MARGIN_URAM = 15
 SEARCH_LIMIT = 50000
 
 # gbs_dfx_columns writes the map:
-#   family <7series or ultrascale>, alone for 7 series
+#   family <7series or ultrascale>
 #   bels <LUTs> <registers> of a slice
 #   region <clock region> <column> <row> <super logic region>
 #   column <clock region> <site type> <site prefix> <first Y> <last Y>
 #          <sites> <tile column> <unit> <free>
+#   gap <clock region> <tile column>, 7 series only: clocks, configuration
+#       and other columns between those of logic. On UltraScale, they share
+#       units with logic.
 # A column is free if a module may have it: only logic in its unit, no
 # fixed cell of the static design, and no pblock there.
 COLUMNS_TCL = r"""
@@ -61,20 +68,33 @@ proc gbs_dfx_columns {path} {
   if {[llength $fixed]} {
     foreach site [get_sites -quiet -of_objects $fixed] { dict set taken $site 1 }
   }
-  set f [open $path w]
-  # Only 7 series have left and right interconnect tiles
-  if {[llength [get_tiles -quiet -filter {TYPE == INT_L}]]} {
-    puts $f "family 7series"
-    close $f
-    return
+  # 7 series interconnect columns go by two, back to back, which a region
+  # must not split: both sides are one unit
+  set pairs {}
+  foreach tile [get_tiles -quiet -filter {TYPE == INT_L}] {
+    lappend pairs [get_property COLUMN $tile]
   }
-  puts $f "family ultrascale"
+  set pairs [lsort -integer -unique $pairs]
+
+  set f [open $path w]
+  puts $f "family [expr {[llength $pairs] ? "7series" : "ultrascale"}]"
   set bels [get_bels -of_objects [lindex [get_sites -filter {SITE_TYPE == SLICEL}] 0]]
   puts $f "bels [llength [lsearch -all -regexp $bels {/[A-H]6LUT$}]] [llength [lsearch -all -regexp $bels {/[A-H]5?FF2?$}]]"
   set logic {NAME =~ SLICE_* || NAME =~ DSP* || NAME =~ RAMB36* || NAME =~ URAM288*}
   foreach region [get_clock_regions] {
     set corner [get_tiles -quiet [get_property TOP_LEFT_TILE $region]]
     puts $f "region $region [get_property COLUMN_INDEX $region] [get_property ROW_INDEX $region] [get_property SLR_REGION_ID $corner]"
+  }
+  if {[llength $pairs]} {
+    set gaps {}
+    foreach tile [get_tiles -quiet -filter {TYPE =~ CLK_HROW* || TYPE =~ CFG_CENTER* || TYPE =~ CFG_SECURITY* || TYPE =~ MONITOR* || TYPE =~ PCIE_BOT* || TYPE =~ PCIE_TOP* || TYPE =~ CMT_TOP* || TYPE =~ GT*_CHANNEL*}] {
+      foreach region [get_clock_regions -quiet -of_objects $tile] {
+        lappend gaps "gap $region [get_property COLUMN $tile]"
+      }
+    }
+    foreach gap [lsort -unique $gaps] { puts $f $gap }
+  }
+  foreach region [get_clock_regions] {
     set columns [dict create]
     set used [dict create]
     foreach site [get_sites -quiet -of_objects $region -filter $logic] {
@@ -97,6 +117,13 @@ proc gbs_dfx_columns {path} {
         }
       }
       set unit [lindex [lsort -dictionary -unique $unit] 0]
+      if {[llength $pairs]} {
+        set best ""
+        foreach left $pairs {
+          set distance [expr {$column <= $left ? $left - $column : $column - $left - 1}]
+          if {$best eq "" || $distance < $best} { set best $distance; set unit INT_$left }
+        }
+      }
       puts $f "column $region [get_property SITE_TYPE $site] $prefix [lindex $ys 0] [lindex $ys end] [llength $ys] $column $unit $free"
     }
   }
@@ -212,12 +239,19 @@ class Region:
     rows: range
     first: int
     last: int
+    # Clock regions away from the one asked for
+    distance: int = 0
 
     def clear_of(self, other: "Region") -> bool:
         """Whether another region leaves a unit between them, or is on
         other rows"""
         return (self.rows.stop <= other.rows.start or other.rows.stop <= self.rows.start
                 or self.last + 1 < other.first or other.last + 1 < self.first)
+
+    def touches(self, other: "Region") -> bool:
+        """Whether another region is right above or below"""
+        return ((self.rows.stop == other.rows.start or other.rows.stop == self.rows.start)
+                and self.first <= other.last and other.first <= self.last)
 
 
 class Device:
@@ -228,7 +262,7 @@ class Device:
         self.slrs: dict[int, str] = {}
         self.clock_regions: dict[str, tuple[int, int]] = {}
         self.total: dict[str, float] = {}
-        self.family = ""
+        self.whole_clock_regions = False
 
     @classmethod
     def parse(cls, text: str) -> "Device":
@@ -240,7 +274,11 @@ class Device:
             if kind == "bels":
                 luts, registers = map(int, fields)
             elif kind == "family":
-                device.family = fields[0]
+                device.whole_clock_regions = fields[0] == "7series"
+            elif kind == "gap":
+                region, position = fields
+                units[region, f"gap {position}"] = _Unit(
+                    int(position), device.clock_regions[region], free=False)
             elif kind == "region":
                 name, column, row, slr = fields
                 device.clock_regions[name] = int(column), int(row)
@@ -314,7 +352,7 @@ class Device:
                 for last in range(first, len(positions)):
                     total = _sum([total, capacity[last]])
                     ends = [_sum(e) for e in zip(ends, edges[last])]
-                    margin = MARGIN_URAM if total.get("urams") else MARGIN
+                    margin = self._margin(total)
                     kept = _sum([total, *({n: -c * margin / CLOCK_REGION_CLBS
                                            for n, c in end.items()} for end in ends)])
                     if free[last] and not shortages(needs, kept):
@@ -329,10 +367,31 @@ class Device:
                 margins = [margin if end else 0 for end in ends]
                 region = Region(
                     [r for run in runs for r in _ranges((stacks[i] for i in run), *margins)],
-                    kept, [names[p] for p in sorted(places)], rows, first, last)
+                    kept, [names[p] for p in sorted(places)], rows, first, last, distance)
                 found.append(((distance, len(runs), len(places), self.area(total),
                                rows.start, first), region))
         return [region for _, region in sorted(found, key=lambda f: f[0])]
+
+    def _margin(self, capacity: Mapping[str, float]) -> int:
+        """CLBs to leave between a region and the next clock region"""
+        if self.whole_clock_regions:
+            return 0
+        return MARGIN_URAM if capacity.get("urams") else MARGIN
+
+    def apart_first(self, regions: list[Region], chosen: list[Region]) -> Iterator[Region]:
+        """Regions in order, but at the same distance of the clock region
+        asked for, those touching none of the chosen ones first
+
+        Those which stop short of clock regions never touch.
+        """
+        for _, group in groupby(regions, key=lambda r: r.distance):
+            touching = []
+            for region in group:
+                if self.whole_clock_regions and any(map(region.touches, chosen)):
+                    touching.append(region)
+                else:
+                    yield region
+            yield from touching
 
 
 def _runs(numbers: list[int]) -> list[list[int]]:
@@ -383,9 +442,6 @@ def regions_find(device: Device, requests: list[Request], static: Mapping[str, f
     Raises:
         RegionError: If there is no room
     """
-    if device.family == "7series":
-        raise RegionError("gbs finds no region on 7 series yet: "
-                          "give a 'region' instead of a 'size'")
     if not device.total.get("luts"):
         raise RegionError("gbs cannot read the resources of this device: give a 'region'")
     everything = ("; ".join(f"{r.name} ({amounts(r.size)})" for r in requests)
@@ -423,7 +479,7 @@ def regions_find(device: Device, requests: list[Request], static: Mapping[str, f
             return None
         if len(chosen) == len(order):
             return chosen
-        for region in choices[order[len(chosen)].name]:
+        for region in device.apart_first(choices[order[len(chosen)].name], chosen):
             steps += 1
             if steps > SEARCH_LIMIT:
                 return None

@@ -19,7 +19,7 @@ LAYOUT = [("L", None, 0), ("ML", None, 1), ("L", "RAMB36", 1), ("L", "DSP48E2", 
           ("ML", None, 1)]
 
 
-def device_text(rows=2, columns=1, slrs=None, taken=(), family="ultrascale",
+def device_text(rows=2, columns=1, slrs=None, taken=(), family="ultrascale", gaps=(),
                 memory="RAMB36"):
     """Map of a device whose clock regions are all alike"""
     lines = [f"family {family}", "bels 8 16"]
@@ -47,6 +47,7 @@ def device_text(rows=2, columns=1, slrs=None, taken=(), family="ultrascale",
                                  f"{tile} {unit} {free}")
                     counts[hard] += 1
                     tile += 1
+    lines += [f"gap {region} {tile}" for region, tile in gaps]
     return "\n".join(lines) + "\n"
 
 
@@ -73,7 +74,7 @@ def test_room_is_left_to_place_and_route():
     assert find(Request("a", {"dsps": 24}), rows=1)["a"].capacity["dsps"] == 24
 
 
-def test_regions_stop_short_of_other_clock_regions():
+def test_ultrascale_stops_short_of_other_clock_regions():
     """Not of the edges of the device"""
     size = {"dsps": 20, "brams": 8}
     region = {row: find(Request("a", size, f"X0Y{row}"), rows=3)["a"] for row in range(3)}
@@ -99,9 +100,40 @@ def test_urams_are_not_cut():
     assert region.ranges == ["SLICE_X3Y75:SLICE_X3Y104", "URAM288_X0Y20:URAM288_X0Y27"]
 
 
-def test_7_series_is_not_supported_yet():
-    with pytest.raises(RegionError, match="on 7 series yet: give a 'region'"):
-        regions_find(Device.parse("family 7series\n"), [Request("a", {"luts": 1})], {}, PART)
+def test_7_series_has_whole_clock_regions():
+    region = find(Request("a", {"dsps": 24}, "X0Y1"), rows=3, family="7series")["a"]
+    assert region.ranges == ["SLICE_X4Y60:SLICE_X4Y119", "DSP48E2_X0Y24:DSP48E2_X0Y47"]
+
+
+def test_7_series_regions_do_not_touch():
+    """Unless they would be further from where they are asked"""
+    def place(near):
+        # There is room for one per clock region
+        size = {"luts": 1900}
+        return list(find(Request("a", size, near), Request("b", size, near),
+                         rows=3, family="7series").values())
+
+    assert [r.clock_regions for r in place("")] == [["X0Y0"], ["X0Y2"]]
+    assert [r.distance for r in place("X0Y1")] == [0, 1]
+
+
+def test_one_piece_is_better_than_one_clock_region():
+    """With columns of something else in between, the region is higher"""
+    def place(gaps):
+        # Twice the tile columns, to have some in between
+        lines = [line.split() for line in device_text(
+            family="7series", gaps=[(f"X0Y{row}", tile) for row in (0, 1) for tile in gaps],
+        ).splitlines()]
+        for fields in lines:
+            if fields[0] == "column":
+                fields[7] = str(2 * int(fields[7]))
+        return regions_find(Device.parse("\n".join(map(" ".join, lines))),
+                            [Request("a", {"luts": 1000})], {}, PART)["a"]
+
+    assert place([]).clock_regions == ["X0Y0"]
+    region = place([5, 13, 23, 27])
+    assert region.clock_regions == ["X0Y0", "X0Y1"]
+    assert len([r for r in region.ranges if r.startswith("SLICE")]) == 1
 
 
 def test_a_region_can_hold_small_memories():

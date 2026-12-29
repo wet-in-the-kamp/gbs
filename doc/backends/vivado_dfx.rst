@@ -173,12 +173,17 @@ as Vivado describes it. The region:
 - is apart from the other partitions, whether they have a ``size`` or a
   ``region``
 - is a rectangle, unless it has to go around columns of something else
-  (configuration, I/O...)
+  (clocks, configuration, I/O...)
 - is the smallest one, on as few clock regions as possible
 
-As AMD recommends (UG909), it stops 5 CLBs before the next clock region (15
-with URAMs), where Vivado routes the modules. The partial bitstream is not
-smaller for it: whole columns of a clock region are always loaded.
+Its height follows what AMD recommends for the device (UG909):
+
+- on UltraScale and UltraScale+, it stops 5 CLBs before the next clock region
+  (15 with URAMs), where Vivado routes the modules. The partial bitstream is
+  not smaller for it: whole columns of a clock region are always loaded.
+- on 7 series, it has whole clock regions, so that modules are reset once
+  loaded. Two regions are not right above each other, unless there is no other
+  place as close to their ``near``.
 
 gbs goes no further: it knows neither the timing of the design nor what the
 partition is connected to. If timing is not met, try another ``near``, or choose
@@ -212,8 +217,8 @@ tells:
        - RAMB36_X5Y13:RAMB36_X5Y22
        - RAMB18_X5Y26:RAMB18_X5Y45
 
-This is for UltraScale and UltraScale+, and was tested on Zynq UltraScale+.
-Partitions of 7 series devices need a ``region``.
+This was tested on a Zynq UltraScale+ board. For 7 series, designs were built,
+but not run on a board yet.
 
 The build stops when there is no room, telling what lacks. A module using more
 than the size gives a warning; one using more than the region has stops the

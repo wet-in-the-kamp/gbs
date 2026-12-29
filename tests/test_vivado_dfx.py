@@ -805,9 +805,7 @@ async def test_platform_implementation(tmp_path):
         "static_synth.dcp", "HD.RECONFIGURABLE} {true} [get_cells {shell/slot}]",
         "read_checkpoint {-cell} {shell/slot}", "create_pblock {pblock_slot}",
         "SLICE_X0Y0:SLICE_X9Y59", "RAMB36_X0Y0:RAMB36_X0Y11",
-        "gbs_dfx_pblock {pblock_slot}",
         "read_checkpoint {-cell} {shell/other}", "create_pblock {pblock_other}",
-        "gbs_dfx_pblock {pblock_other}",
         "place_design", "route_design", "design.dcp", "gbs_dfx_version",
         "update_design {-cell} {shell/slot} {-black_box}",
         "update_design {-cell} {shell/other} {-black_box}",
@@ -855,7 +853,8 @@ async def test_platform_finds_the_region_of_a_size(tmp_path):
     steps = [position(commands, text) for text in (
         "static_usage.txt", "read_checkpoint {-cell} {shell/slot}",
         "create_pblock {pblock_other}", "gbs_dfx_columns {", "create_pblock {pblock_slot}",
-        "{-add} {SLICE_X1Y65:SLICE_X3Y114}", "slot_region.txt", "place_design")]
+        "{-add} {SLICE_X1Y65:SLICE_X3Y114}", "gbs_dfx_pblock {pblock_slot}",
+        "slot_region.txt", "place_design")]
     assert steps == sorted(steps)
     regions = json.loads(tasks[0].output_path(dfx_task.REGIONS).read_text())
     assert regions == {
@@ -929,7 +928,6 @@ async def test_module_implementation(tmp_path):
 @pytest.mark.parametrize("command, step", [
     ("read_checkpoint {-cell} {shell/other}", "link the module of partition other"),
     ("resize_pblock", "floorplan"),
-    ("gbs_dfx_pblock", "floorplan"),
     ("place_design", "place the design"),
     ("lock_design", "lock the static design"),
 ])
