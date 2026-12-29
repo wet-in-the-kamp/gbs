@@ -82,6 +82,10 @@ class QuartusDfxPlatformDispatcher(_DfxDispatcher):
     def _cells_create(self) -> None:
         entities = self.context.dfx_cells
         for name, p in self.partitions.items():
+            if p.get("size"):
+                raise ConfigurationError(
+                    f"DFX partition '{name}': gbs only finds a region from a size for Vivado, "
+                    f"give a 'region'")
             entity = (entities.get(Path(p["file"]).resolve(), "") if p.get("file") else "")
             if not p["instance"] and not entity:
                 raise ConfigurationError(

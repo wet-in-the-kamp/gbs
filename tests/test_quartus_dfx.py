@@ -252,6 +252,13 @@ async def test_needs_instance_or_entity(tmp_path):
                     edit=lambda s: s.replace("          instance: shell/slot\n", ""))
 
 
+@pytest.mark.asyncio
+async def test_size_is_for_vivado(tmp_path):
+    with pytest.raises(Exception, match="'slot': gbs only finds a region from a size for Vivado"):
+        await build(tmp_path, "platform", edit=lambda s: s.replace(
+            "region: X10_Y20:X59_Y79", "size: {luts: 700}"))
+
+
 def slot_file(monkeypatch, tmp_path):
     """The slot partition described in a file, its entity told by a plugin"""
     description = tmp_path / "slot.yaml"
