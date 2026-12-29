@@ -373,6 +373,11 @@ The locked static design is a checkpoint, which works on every device family
 with DFX support. Abstract shells, which UltraScale+ and Versal devices allow,
 are not used.
 
+Vivado resets the logic of a module once it is loaded, so that its registers
+start with their initial values. On 7 series, this needs a region made of whole
+clock regions (50 slices high). With another one, the build warns, and modules
+must reset their logic themselves.
+
 Matching Bitstreams
 -------------------
 

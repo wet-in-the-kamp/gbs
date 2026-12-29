@@ -152,6 +152,25 @@ proc gbs_dfx_ports {path} {
   close $f
 }
 
+# What a pblock needs to be reconfigured, on top of its ranges. UltraScale
+# and later always reset the logic of a module once loaded; 7 series do so
+# on request, for whole clock regions only (50 slices high).
+proc gbs_dfx_pblock {name} {
+  set pblock [get_pblocks $name]
+  if {![llength [get_tiles -quiet -filter {TYPE == INT_L}]]} {
+    set_property SNAPPING_MODE ON $pblock
+    return
+  }
+  set_property SNAPPING_MODE ROUTING $pblock
+  foreach {- first last} [regexp -all -inline {SLICE_X\d+Y(\d+):SLICE_X\d+Y(\d+)} [get_property GRID_RANGES $pblock]] {
+    if {$first % 50 || ($last + 1) % 50} {
+      send_msg_id {GBS 2-3} WARNING "The region of $name is not made of whole clock regions: its modules are not reset once loaded, and must reset their logic themselves"
+      return
+    }
+  }
+  set_property RESET_AFTER_RECONFIG true $pblock
+}
+
 proc gbs_dfx_version {path} {
   set f [open $path w]
   puts $f [version -short]
@@ -521,8 +540,7 @@ class Implementation(_SessionOwner, ReportingCommand):
         await self.command_run(tcl.Command(["add_cells_to_pblock", pblock, cell.cell]))
         for sites in cell.region:
             await self.command_run(tcl.Command(["resize_pblock", pblock, "-add", sites]))
-        await self.command_run(tcl.Command([
-            "set_property", "SNAPPING_MODE", "ON", pblock]))
+        await self.command_run(tcl.Command(["gbs_dfx_pblock", cell.pblock]))
         self.error_check(f"floorplan DFX partition {cell.name}")
 
 
